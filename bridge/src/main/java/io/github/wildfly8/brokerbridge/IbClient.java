@@ -42,4 +42,15 @@ interface IbClient {
 
 	/** The orders of this client id (or of every client when {@code apiOnly} is false) that the broker has completed: completedOrder callbacks, then completedOrdersEnd. */
 	void reqCompletedOrders(boolean apiOnly);
+
+	/**
+	 * The account's values, its portfolio and the time of its last update: updateAccountValue, updatePortfolio and updateAccountTime callbacks, the whole
+	 * account first (then accountDownloadEnd) and every change after it; {@code subscribe=false} ends it. The broker allows one such subscription per client session.
+	 */
+	void reqAccountUpdates(boolean subscribe, String account);
+
+	/** The account's profit and loss of the day, unrealized and realized: pnl callbacks under {@code reqId}, until {@link #cancelPnL}. */
+	void reqPnL(int reqId, String account);
+
+	void cancelPnL(int reqId);
 }

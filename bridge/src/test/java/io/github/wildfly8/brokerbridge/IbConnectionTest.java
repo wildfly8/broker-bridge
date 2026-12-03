@@ -601,4 +601,123 @@ class IbConnectionTest {
 			conn.stop();
 		}
 	}
+
+	/**
+	 * The broker names the account in the answer to the handshake; the account feed (FR-BRK-33) starts from that callback, once per session, and the
+	 * Gateway's restart ends it with the session and a new session asks again: what an earlier session read is never served.
+	 */
+	@Test
+	void theAccountFeedStartsFromTheCallbackThatNamesTheAccountOncePerSessionAndAgainAfterAReconnect() throws Exception {
+		BridgeConfig config = BridgeConfig.fromEnv(java.util.Map.of());
+		BridgeState state = new BridgeState();
+		EventHub hub = new EventHub(EventLog.inMemory(1000, System.currentTimeMillis()));
+		FakeIbClient ib = new FakeIbClient();
+		IbCallbacks callbacks = new IbCallbacks(state, hub, false);
+		BrokerService broker = new BrokerService(ib, state, false, hub.eventLog());
+		IbConnection conn = new IbConnection(config, ib, state, hub, broker, Duration.ofMillis(800), Duration.ofMillis(800));
+		callbacks.listener(conn);
+		ib.onOpenOrders = () -> {
+			callbacks.openOrderEnd();
+			callbacks.completedOrdersEnd();
+		};
+		ib.onConnect = () -> callbacks.managedAccounts("DU1234567,DU7654321");
+		ib.onAccountUpdates = account -> {
+			callbacks.updateAccountValue("NetLiquidation", "1000.50", "USD", account);
+			callbacks.updateAccountTime("14:07");
+			callbacks.accountDownloadEnd(account);
+		};
+
+		conn.start();
+		try {
+			waitFor(() -> state.connected() && state.account.read(true) != null);
+			assertEquals(1, ib.count("accountUpdates true DU1234567"), "the first account of the list, and no other: " + ib.calls);
+			assertEquals(1, ib.count("accountUpdates"), ib.calls.toString());
+			assertTrue(ib.calls.stream().anyMatch(c -> c.matches("pnl \\d+ DU1234567")), "and its profit and loss: " + ib.calls);
+			assertFalse(ib.calls.toString().contains("DU7654321"));
+
+			callbacks.managedAccounts("DU1234567,DU7654321");
+			Thread.sleep(150);
+			assertEquals(1, ib.count("accountUpdates"), "the broker names its accounts again in the same session: it is asked once");
+			assertEquals(1, ib.count("pnl "));
+
+			// the Gateway restarts: the feed goes with the session, and the next one asks again
+			ib.connected = false;
+			callbacks.connectionClosed();
+			assertNull(state.account.read(true), "no line of the earlier session is served");
+			waitFor(() -> ib.count("accountUpdates") == 2 && state.connected() && state.account.read(true) != null);
+			assertEquals(2, ib.count("pnl "), "the profit and loss is asked again with the session");
+			assertEquals("DU*****67", state.account.read(true).account());
+		} finally {
+			conn.stop();
+		}
+	}
+
+	/** A request that the feed could not make is the feed's own: the session is marked up, takes its orders and does not call itself broken. */
+	@Test
+	void anAccountFeedThatCannotBeStartedNeitherFailsTheSessionNorIsItsError() throws Exception {
+		BridgeConfig config = BridgeConfig.fromEnv(java.util.Map.of());
+		BridgeState state = new BridgeState();
+		EventHub hub = new EventHub(EventLog.inMemory(1000, System.currentTimeMillis()));
+		FakeIbClient ib = new FakeIbClient();
+		IbCallbacks callbacks = new IbCallbacks(state, hub, false);
+		BrokerService broker = new BrokerService(ib, state, false, hub.eventLog());
+		IbConnection conn = new IbConnection(config, ib, state, hub, broker, Duration.ofMillis(20), Duration.ofMillis(80));
+		callbacks.listener(conn);
+		ib.onOpenOrders = () -> {
+			callbacks.openOrderEnd();
+			callbacks.completedOrdersEnd();
+		};
+		ib.onConnect = () -> callbacks.managedAccounts("DU1234567");
+		ib.onAccountUpdates = account -> {
+			throw new IllegalStateException("the request for " + account + " was refused");
+		};
+
+		conn.start();
+		try {
+			waitFor(state::connected);
+			waitFor(() -> state.account.reason() != null);
+			assertEquals("java.lang.IllegalStateException: the request for DU*****67 was refused", state.account.reason(), "masked, and the feed's reason");
+			assertNull(state.status(false).lastError(), "the connection's error is the broker's, not the feed's");
+			assertNull(state.account.read(true));
+			assertEquals(1, ib.connectAttempts, "the session was not dropped for it");
+		} finally {
+			conn.stop();
+		}
+	}
+
+	/** The feed asks on a thread of its own: a request that does not return does not hold back the reading of the orders or the marking up. */
+	@Test
+	void anAccountFeedThatDoesNotReturnDoesNotHoldBackTheSession() throws Exception {
+		BridgeConfig config = BridgeConfig.fromEnv(java.util.Map.of());
+		BridgeState state = new BridgeState();
+		EventHub hub = new EventHub(EventLog.inMemory(1000, System.currentTimeMillis()));
+		FakeIbClient ib = new FakeIbClient();
+		IbCallbacks callbacks = new IbCallbacks(state, hub, false);
+		BrokerService broker = new BrokerService(ib, state, false, hub.eventLog());
+		IbConnection conn = new IbConnection(config, ib, state, hub, broker, Duration.ofMillis(20), Duration.ofMillis(80));
+		callbacks.listener(conn);
+		ib.onOpenOrders = () -> {
+			callbacks.openOrderEnd();
+			callbacks.completedOrdersEnd();
+		};
+		java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+		ib.onConnect = () -> callbacks.managedAccounts("DU1234567");
+		ib.onAccountUpdates = account -> {
+			try {
+				release.await(10, TimeUnit.SECONDS);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+		};
+
+		conn.start();
+		try {
+			waitFor(state::connected);
+			assertTrue(ib.count("accountUpdates") == 1 && release.getCount() == 1, "marked up while the feed's request is still out: " + ib.calls);
+			release.countDown();
+		} finally {
+			release.countDown();
+			conn.stop();
+		}
+	}
 }

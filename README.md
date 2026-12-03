@@ -1,8 +1,8 @@
 # broker-bridge
 
 A **broker-neutral HTTP + Server-Sent Events API on localhost** for trading programs.
-It exposes quotes, snapshots, historical bars, contract lookup, orders, order status
-and fills as plain JSON, in broker-neutral terms: `instrument`, `side`, `LIMIT`,
+It exposes quotes, snapshots, historical bars, contract lookup, orders, order status,
+fills and the account the session manages (its values, positions and profit and loss) as plain JSON, in broker-neutral terms: `instrument`, `side`, `LIMIT`,
 `fillId`, `brokerId`.
 
 Any program in any language can use it over a socket. A client never links a broker's
@@ -85,12 +85,24 @@ All bodies are JSON; errors are `{"error": "…"}` (plus `"retryable": true` whe
 | POST | `/v1/contracts/resolve` | `{instrument}` → `{instrument, marketName, minTick, priceMagnifier, orderTypes, validExchanges}` · 404 none |
 | POST | `/v1/orders` | `{clientOrderId, tag, instrument, side, quantity, type: LIMIT|MARKET|STOP|STOP_LIMIT|LIMIT_IF_TOUCHED, limitPrice, stopPrice (also the touch price), timeInForce: DAY|GTC|IOC, allOrNone, orderRef, modify}` → 202 (handed to IB's client: not an acknowledgement, the order's `order-status` events are) · 400 the order is wrong by itself (quantity, type, time in force, side, a price, a multiplier that is no number, a reference over 128 characters): it is looked at first, before the state of the session, IB's link and the client order id, so a 400 is never a reason to wait, and nothing is claimed or sent, so the same `clientOrderId` can be sent again corrected · 401 token missing or wrong (when one is configured) · 403 disabled · 409 duplicate id · 503 disconnected, or IB's link to its servers is down (`linkUp`) |
 | DELETE | `/v1/orders/{clientOrderId}` | → 202 (also with `BRIDGE_ORDERS_ENABLED=false`: a cancel is not an order) · 401 token missing or wrong (when one is configured) · 404 unknown · 503 disconnected, or IB's link to its servers is down |
+| GET | `/v1/account` | → `{account (masked), updatedAt, brokerTime, linkUp, values: [{key, value, currency}], positions: [{instrument, quantity, marketPrice, marketValue, averageCost, unrealizedPnl, realizedPnl}], pnl: {daily, unrealized, realized}}`: what the broker reports about the account the session manages, read at every connect and kept current while the session is up (see Behaviour, and Account below). It is a read of what the bridge holds, so it needs no token and asks the broker for nothing · 503 retryable while disconnected, and until the broker has ended its first download of the account |
 | GET | `/v1/events` | `text/event-stream`: `connection`, `quote`, `snapshot-end`, `order-status`, `fill`, `error`; `: heartbeat` every 15 s |
 
 **Instrument**: `{symbol, type: STOCK|OPTION|FUTURE|FUTURE_OPTION|INDEX|FX|COMBO, exchange, primaryExchange, currency,
 expiry, right: CALL|PUT, strike, multiplier, brokerId, legs: [{brokerId, ratio, side, exchange}]}`. A `multiplier` is a positive number or empty
 (400 otherwise, on every route): IB's client parses it when it encodes an order, and closes the session, for every client, when it
 is not one.
+
+**Account**: `values` are the broker's own account lines: `key` is the broker's name for the value (with the IB adapter, its account-value keys, such as
+`NetLiquidation`, `TotalCashValue` and `BuyingPower`; a key that ends `-S` or `-C` is a segment of the account, securities or commodities, neither is the total),
+`value` the broker's text of it (a number as text, or a word such as `INDIVIDUAL`), `currency` the broker's (`BASE` is the account's base currency; left out when
+the line has none); an account id inside a value is masked like `account`. `positions` is the portfolio: `quantity` is signed (negative is short),
+`averageCost` is the broker's average cost per unit of `quantity` **with the multiplier counted in** (an option bought at 13.10 shows 1310.00), and a position at
+quantity 0 is not listed; a figure the broker has not reported is left out. `pnl` is the account's profit and loss of the day, unrealized and realized, in its base
+currency, and is left out until the broker has sent it. `updatedAt` is when the bridge last received a line of the values or the portfolio (the broker sends the
+values at most every three minutes, and a position when it changes; the profit and loss has a subscription of its own and does not move it), `brokerTime` the
+broker's own clock text of its last update (in no zone the bridge knows), and `linkUp` is the status's (false while IB's link to its servers is down, when the lines
+may be old). The lists are sorted (values by key and currency, positions by symbol, type, expiry and strike), so that two reads of an unchanged account are equal.
 
 **Quote event**: `{tag, subscriptionId, field, code, price, size, option: {impliedVol, delta, gamma, theta, vega,
 optionPrice, underlyingPrice}, time, delayed}`. `code` is the broker's own numeric field code (with the IB adapter, an IB tick
@@ -186,7 +198,17 @@ keep working. Removing or renaming a field, or changing its meaning, needs `/v2`
   lost settings volume can make the broker's own counter come back lower), and an id taken anyway is skipped (up to
   10,000, then 503). The record of an order whose last status is not final (a GTC order can work for weeks) is not
   dropped for age; the oldest records of ended orders go first, and at most 100,000 are kept in all.
-- Account ids are masked in logs, status and events (`DU*****67`).
+- **The account.** After the handshake the broker names the accounts of the session. The bridge reads the **first** one with a standing subscription for its values and
+  portfolio and another for its profit and loss, started from the callback that names it, on a thread of its own: a refusal or a delay of the feed never touches the
+  reading of the orders or the marking up of the session. `GET /v1/account` serves the latest: 200 once the broker has ended its first download, a retryable 503
+  before that, while the session is down, and (with the reason) when the request could not be sent. The feed is dropped when the session ends, so that no line of an
+  earlier session is served, and asked again at every connect. An error that the broker reports against the profit-and-loss request is logged (account masked) and kept
+  as the feed's reason: it is neither the connection's `lastError` nor an `error` event. The log has one line when the account has been read, with counts and no value.
+  IB's 2101 (clients hold another account) and 2100 (another client asked for the account's data, and the broker took the subscription away) are told by their code: before the
+  first download has ended the 503 says so; after it, what was read is served as it is, and its `updatedAt` stops moving. The bridge does not ask again in the same session: a client of
+  the broker's own that asks for the account's data would lose it to the bridge in turn. Limits: the first account only; no profit and loss per position; no history; the broker sends
+  the values at most every three minutes and only what changed, so with the market closed an old `updatedAt` does not by itself mean old figures.
+- Account ids are masked in logs, status, events and the account feed (`DU*****67`).
 
 ## Layout
 
@@ -195,7 +217,8 @@ pom.xml                    parent (JDK 25)
 third_party/ib-tws-api/    IB's client, unmodified (see its README for source and checksum)
 bridge/                    the bridge (io.github.wildfly8.brokerbridge)
                            no IB import:  BridgeHttpServer, Model, Json, EventHub, EventLog, BridgeState,
-                                          BridgeConfig, BridgeMain, ApiException, IbConnection (reconnect loop),
+                                          AccountFeed (the account's latest lines), BridgeConfig, BridgeMain,
+                                          ApiException, IbConnection (reconnect loop),
                                           QuoteFields (the numeric codes are IB tick types)
                            uses IB's client: BrokerService, Orders, Contracts, IbCallbacks, IbClient, SocketIbClient
 Dockerfile                 eclipse-temurin 25 JRE image

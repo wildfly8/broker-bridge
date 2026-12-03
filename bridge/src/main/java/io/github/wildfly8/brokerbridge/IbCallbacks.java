@@ -34,6 +34,9 @@ class IbCallbacks extends DefaultEWrapper {
 		void closed();
 
 		void restored(boolean dataLost);
+
+		/** The broker has named the account the session manages (the first of its list): the account feed starts from here. */
+		default void accountKnown(String account) {}
 	}
 
 	static final int NO_SECURITY = 200;
@@ -279,11 +282,67 @@ class IbCallbacks extends DefaultEWrapper {
 				Contracts.fromIb(contract)));
 	}
 
+	// ---- the account ----
+
+	@Override
+	public void updateAccountValue(String key, String value, String currency, String accountName) {
+		state.account.value(key, value, currency);
+	}
+
+	@Override
+	public void updatePortfolio(Contract contract, Decimal position, double marketPrice, double marketValue, double averageCost,
+			double unrealizedPNL, double realizedPNL, String accountName) {
+		Double quantity = number(position);
+		if (contract == null || quantity == null) {
+			return;
+		}
+		state.account.position(Contracts.fromIb(contract), quantity, reported(marketPrice), reported(marketValue), reported(averageCost),
+				reported(unrealizedPNL), reported(realizedPNL));
+	}
+
+	@Override
+	public void updateAccountTime(String timeStamp) {
+		state.account.time(timeStamp);
+	}
+
+	@Override
+	public void accountDownloadEnd(String accountName) {
+		AccountFeed.Counts read = state.account.end();
+		if (read != null) {
+			// counts only: what the account holds and is worth is in no log
+			log.info("Account feed read: {} values, {} positions", read.values(), read.positions());
+		}
+	}
+
+	@Override
+	public void pnl(int reqId, double dailyPnL, double unrealizedPnL, double realizedPnL) {
+		if (state.account.owns(reqId)) {
+			state.account.pnl(reported(dailyPnL), reported(unrealizedPnL), reported(realizedPnL));
+		}
+	}
+
 	// ---- session ----
 
 	@Override
 	public void managedAccounts(String accountsList) {
 		state.accounts(Json.maskAccounts(accountsList));
+		String first = firstAccount(accountsList);
+		if (first != null) {
+			listener.accountKnown(first);
+		}
+	}
+
+	/** The first account of the broker's comma-separated list, or null when it names none. */
+	static String firstAccount(String accountsList) {
+		if (accountsList == null) {
+			return null;
+		}
+		for (String name : accountsList.split(",")) {
+			if (!name.isBlank()) {
+				return name.trim();
+			}
+		}
+		return null;
 	}
 
 	@Override
@@ -308,6 +367,18 @@ class IbCallbacks extends DefaultEWrapper {
 	@Override
 	public void error(int id, long errorTime, int code, String msg, String advancedOrderRejectJson) {
 		String text = Json.maskAccounts(msg);
+		if (state.account.owns(id)) {
+			// a refusal of the account's profit-and-loss request: the feed's own, neither the connection's last error nor an event that the
+			// engine or the portal would read as a broken session
+			log.warn("IB error {} on the account feed (id {}): {}", code, id, text);
+			state.account.failed(code + " " + text);
+			return;
+		}
+		if (code == 2100 || code == 2101) {
+			// IB takes the account's data subscription away (2100: another client asked for it) or refuses it (2101: clients hold another account). Neither
+			// carries a request id, so they are told by their code: the reason of a reading that has not come. The line below stays as for any 21xx.
+			state.account.failed(code + " " + text);
+		}
 		if (code >= 2100 && code < 2200 && !WARNINGS.contains(code)) {
 			dataFarm(code, text);
 			int held = FARM_STATUS.contains(code) ? 0 : repeats.admit(code);
@@ -427,5 +498,10 @@ class IbCallbacks extends DefaultEWrapper {
 
 	private static Double computed(double v) {
 		return v == Double.MAX_VALUE || v == -2 ? null : v;
+	}
+
+	/** A figure of the account: IB marks "not reported" with Double.MAX_VALUE, and a figure that is no finite number cannot go into JSON. */
+	private static Double reported(double v) {
+		return v == Double.MAX_VALUE || Double.isNaN(v) || Double.isInfinite(v) ? null : v;
 	}
 }

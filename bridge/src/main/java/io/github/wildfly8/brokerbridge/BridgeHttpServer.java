@@ -57,6 +57,7 @@ final class BridgeHttpServer {
 		this.server = HttpServer.create(new InetSocketAddress(bind, port), 0);
 		server.setExecutor(executor);
 		route("/v1/status", this::status);
+		route("/v1/account", this::account);
 		route("/v1/subscriptions", this::subscriptions);
 		route("/v1/snapshots", this::snapshots);
 		route("/v1/history", this::history);
@@ -108,6 +109,14 @@ final class BridgeHttpServer {
 	private void status(HttpExchange ex) throws IOException {
 		expect(ex, "GET", "/v1/status");
 		reply(ex, 200, broker.status());
+	}
+
+	/** The account the session manages, as the broker reports it: a read of what the bridge already holds, so it needs no order token. */
+	private void account(HttpExchange ex) throws IOException {
+		expect(ex, "GET", "/v1/account");
+		// the account is private: nothing between the caller and the bridge keeps a copy
+		ex.getResponseHeaders().set("Cache-Control", "no-store");
+		reply(ex, 200, broker.account());
 	}
 
 	private void subscriptions(HttpExchange ex) throws IOException {

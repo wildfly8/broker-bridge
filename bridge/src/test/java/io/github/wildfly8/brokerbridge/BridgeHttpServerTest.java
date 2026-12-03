@@ -770,6 +770,117 @@ class BridgeHttpServerTest {
 		assertEquals(0, ib.count("placeOrder"));
 	}
 
+	// ---- the account (FR-BRK-33) ----
+
+	/** What the broker sends for an account before it ends its first download: two values, one position and its clock. */
+	private void feedAccount() {
+		state.account.begin("DU*****67");
+		callbacks.updateAccountValue("AccountCode", "DU1234567", "", "DU1234567");
+		callbacks.updateAccountValue("NetLiquidation", "1012345.67", "USD", "DU1234567");
+		callbacks.updatePortfolio(Contracts.toIb(new Model.Instrument("SPY", "STOCK", null, "ARCA", "USD", null, null, null, null, "756733", null)),
+				Decimal.get(BigDecimal.valueOf(100)), 501.25, 50125.0, 480.5, 2075.0, 0.0, "DU1234567");
+		callbacks.updateAccountTime("14:07");
+	}
+
+	@Test
+	void theAccountIsServedOnceTheBrokerHasEndedItsFirstDownloadAndNeverBefore() throws Exception {
+		start(true, true, "a-token-of-at-least-16-chars");
+		HttpResponse<String> early = send("GET", "/v1/account", null);
+		assertEquals(503, early.statusCode(), "no order token is needed, and nothing has been read yet: " + early.body());
+		assertTrue(json(early).get("retryable").asBoolean());
+		assertEquals("the account has not been read yet", json(early).get("error").asText());
+		feedAccount();
+		assertEquals(503, send("GET", "/v1/account", null).statusCode(), "half an account is never served");
+		callbacks.accountDownloadEnd("DU1234567");
+		state.account.pnlRequest(1007);
+		callbacks.pnl(1007, 123.4, 2075.0, 0.0);
+
+		HttpResponse<String> r = send("GET", "/v1/account", null);
+		assertEquals(200, r.statusCode(), r.body());
+		assertEquals("application/json", r.headers().firstValue("Content-Type").orElse(null));
+		assertEquals("no-store", r.headers().firstValue("Cache-Control").orElse(null));
+		JsonNode a = json(r);
+		assertEquals("DU*****67", a.get("account").asText());
+		assertEquals("14:07", a.get("brokerTime").asText());
+		assertTrue(a.get("linkUp").asBoolean());
+		assertTrue(a.has("updatedAt"));
+		assertEquals(2, a.get("values").size());
+		assertEquals("AccountCode", a.get("values").get(0).get("key").asText());
+		assertEquals("DU*****67", a.get("values").get(0).get("value").asText());
+		assertFalse(a.get("values").get(0).has("currency"));
+		assertEquals("NetLiquidation", a.get("values").get(1).get("key").asText());
+		assertEquals("1012345.67", a.get("values").get(1).get("value").asText());
+		assertEquals("USD", a.get("values").get(1).get("currency").asText());
+		JsonNode p = a.get("positions").get(0);
+		assertEquals("SPY", p.get("instrument").get("symbol").asText());
+		assertEquals("756733", p.get("instrument").get("brokerId").asText());
+		assertEquals(100.0, p.get("quantity").asDouble());
+		assertEquals(501.25, p.get("marketPrice").asDouble());
+		assertEquals(480.5, p.get("averageCost").asDouble());
+		assertEquals(123.4, a.get("pnl").get("daily").asDouble());
+		assertEquals(2075.0, a.get("pnl").get("unrealized").asDouble());
+		assertFalse(r.body().contains("DU1234567"), "the account id never leaves the bridge: " + r.body());
+		assertTrue(BridgeHttpServer.lastHandlerVirtual, "handlers must run on virtual threads");
+	}
+
+	@Test
+	void theAccountRouteNeedsTheSessionToBeUp() throws Exception {
+		start(false, false);
+		HttpResponse<String> r = send("GET", "/v1/account", null);
+		assertEquals(503, r.statusCode(), r.body());
+		assertEquals("broker disconnected", json(r).get("error").asText());
+		assertTrue(json(r).get("retryable").asBoolean());
+	}
+
+	@Test
+	void theAccountOfAnEarlierSessionIsNotServedAfterTheSessionEnds() throws Exception {
+		start(false, true);
+		feedAccount();
+		callbacks.accountDownloadEnd("DU1234567");
+		assertEquals(200, send("GET", "/v1/account", null).statusCode());
+		callbacks.connectionClosed();
+		HttpResponse<String> down = send("GET", "/v1/account", null);
+		assertEquals(503, down.statusCode(), down.body());
+		assertEquals("broker disconnected", json(down).get("error").asText());
+		state.connected(true, 222);
+		HttpResponse<String> next = send("GET", "/v1/account", null);
+		assertEquals(503, next.statusCode(), "the next session has read nothing yet: " + next.body());
+		assertEquals("the account has not been read yet", json(next).get("error").asText());
+	}
+
+	@Test
+	void theAccountSaysWhenIBsLinkIsDownAndAFeedThatFailedSaysWhy() throws Exception {
+		start(false, true);
+		feedAccount();
+		callbacks.accountDownloadEnd("DU1234567");
+		callbacks.error(-1, 0L, 1100, "Connectivity between IBKR and Trader Workstation has been lost.", null);
+		assertFalse(json(send("GET", "/v1/account", null)).get("linkUp").asBoolean(), "the lines may be old");
+		callbacks.error(-1, 0L, 1102, "Connectivity between IB and Trader Workstation has been restored - data maintained.", null);
+		assertTrue(json(send("GET", "/v1/account", null)).get("linkUp").asBoolean());
+
+		// a feed whose request failed before the first download ended
+		state.connected(false, null);
+		state.connected(true, 222);
+		state.account.begin("DU*****67");
+		state.account.failed("321 the request was refused");
+		HttpResponse<String> r = send("GET", "/v1/account", null);
+		assertEquals(503, r.statusCode(), r.body());
+		assertEquals("the account feed failed: 321 the request was refused", json(r).get("error").asText());
+		assertTrue(json(r).get("retryable").asBoolean());
+	}
+
+	@Test
+	void theAccountRouteIsAReadAtItsOwnPathOnly() throws Exception {
+		start(false, true);
+		HttpResponse<String> post = send("POST", "/v1/account", "{}");
+		assertEquals(405, post.statusCode());
+		assertEquals("GET", post.headers().firstValue("Allow").orElse(null));
+		assertEquals(405, send("DELETE", "/v1/account", null).statusCode());
+		assertEquals(405, send("PUT", "/v1/account", "{}").statusCode());
+		assertEquals(404, send("GET", "/v1/account/x", null).statusCode());
+		assertEquals(0, ib.count("accountUpdates") + ib.count("pnl "), "a read of what the bridge holds asks the broker for nothing");
+	}
+
 	private static void waitFor(java.util.function.BooleanSupplier cond) throws InterruptedException {
 		long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
 		while (!cond.getAsBoolean() && System.nanoTime() < until) {

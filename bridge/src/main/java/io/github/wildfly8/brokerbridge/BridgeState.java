@@ -41,6 +41,8 @@ final class BridgeState {
 	final Map<Long, Integer> ibIdByClientOrderId = new ConcurrentHashMap<>();
 	/** The reading of the broker's open and completed orders that the connection is making, or null when none is. */
 	volatile OrderSync sync;
+	/** The latest of the account the session manages (values, portfolio, profit and loss); cleared when the session ends. */
+	final AccountFeed account = new AccountFeed();
 
 	private final String startedAt = Instant.now().toString();
 	private final Map<String, Boolean> dataFarms = new ConcurrentHashMap<>();
@@ -74,6 +76,8 @@ final class BridgeState {
 			linkDownSince = null;
 			dataFarms.clear();
 			nextOrderId.set(-1);
+			// a line of the account that an earlier session sent is never served on the next one
+			account.clear();
 		}
 	}
 

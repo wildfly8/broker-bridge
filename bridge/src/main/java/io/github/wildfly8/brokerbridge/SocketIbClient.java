@@ -172,4 +172,20 @@ final class SocketIbClient implements IbClient {
 	public void reqCompletedOrders(boolean apiOnly) {
 		socket.reqCompletedOrders(apiOnly);
 	}
+
+	@Override
+	public void reqAccountUpdates(boolean subscribe, String account) {
+		socket.reqAccountUpdates(subscribe, account);
+	}
+
+	@Override
+	public void reqPnL(int reqId, String account) {
+		// no model code: the account itself, not one of its models
+		socket.reqPnL(reqId, account, "");
+	}
+
+	@Override
+	public void cancelPnL(int reqId) {
+		socket.cancelPnL(reqId);
+	}
 }

@@ -102,6 +102,34 @@ public final class Model {
 	public record ConnectionStatus(boolean connected, Integer serverVersion, String accounts, String lastError,
 			boolean ordersEnabled, String since, Map<String, Boolean> dataFarms, String startedAt, boolean durable, boolean linkUp) {}
 
+	/**
+	 * One line of the account as the broker reports it: {@code key} is the broker's own name for it (with the IB adapter, its account-value key, such as
+	 * {@code NetLiquidation}; a name that ends {@code -S} or {@code -C} is a segment of the account, not its total), {@code value} the broker's text of
+	 * it (a number as text, or a word) with any account id in it masked, {@code currency} the broker's ({@code BASE} is the account's base currency),
+	 * left out when the line has none.
+	 */
+	public record AccountValue(String key, String value, String currency) {}
+
+	/**
+	 * One position of the account's portfolio as the broker reports it. {@code averageCost} is the broker's average cost per unit of {@code quantity}
+	 * with the contract's multiplier counted in (an option bought at 13.10 shows 1310.00); {@code quantity} is signed. A field the broker has no value
+	 * for is left out.
+	 */
+	public record AccountPosition(Instrument instrument, double quantity, Double marketPrice, Double marketValue, Double averageCost,
+			Double unrealizedPnl, Double realizedPnl) {}
+
+	/** The account's profit and loss in its base currency: the day's, unrealized and realized; a field the broker has not sent is left out. */
+	public record AccountPnl(Double daily, Double unrealized, Double realized) {}
+
+	/**
+	 * What the broker reports about the account the session manages ({@code GET /v1/account}). {@code account} is masked; {@code updatedAt} is when the
+	 * bridge last received a line of the account's values or portfolio (the profit and loss has a subscription of its own and does not move it);
+	 * {@code brokerTime} is the broker's own clock text of its last update, in no zone the bridge knows; {@code linkUp} is the connection status's
+	 * (false while IB's link to its servers is down, when the lines may be old). The lists are sorted, so that two reads of an unchanged account are equal.
+	 */
+	public record Account(String account, String updatedAt, String brokerTime, boolean linkUp, List<AccountValue> values,
+			List<AccountPosition> positions, AccountPnl pnl) {}
+
 	public record SnapshotEnd(int subscriptionId, String tag) {}
 
 	/** {@code clientOrderId} is set when the error belongs to an order, {@code requestId} otherwise. */

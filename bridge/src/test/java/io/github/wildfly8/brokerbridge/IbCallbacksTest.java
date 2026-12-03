@@ -531,4 +531,127 @@ class IbCallbacksTest {
 		assertNotNull(json(last[1]).get("since"));
 		assertNotNull(json(last[1]).get("startedAt"));
 	}
+
+	// ---- the account (FR-BRK-33) ----
+
+	private static final Instrument HELD_SPY = new Instrument("SPY", "STOCK", null, "ARCA", "USD", null, null, null, null, "756733", null);
+	private static final Instrument HELD_CALL = new Instrument("SPY", "OPTION", null, null, "USD", "20261218", "CALL", 500.0, "100", "812345678", null);
+
+	private static com.ib.client.Contract held(Instrument instrument) {
+		return Contracts.toIb(instrument);
+	}
+
+	@Test
+	void theAccountCallbacksFillTheFeedAndItIsReadableOnlyAfterTheDownloadEnds() throws Exception {
+		assertTrue(state.account.begin("DU*****67"));
+		callbacks.updateAccountValue("AccountCode", "DU1234567", "", "DU1234567");
+		callbacks.updateAccountValue("NetLiquidation", "1012345.67", "USD", "DU1234567");
+		callbacks.updateAccountValue("Cushion", "0.972", "", "DU1234567");
+		callbacks.updatePortfolio(held(HELD_SPY), Decimal.get(BigDecimal.valueOf(100)), 501.25, 50125.0, 480.5, 2075.0, 0.0, "DU1234567");
+		callbacks.updatePortfolio(held(HELD_CALL), Decimal.get(BigDecimal.valueOf(-1)), 12.4, -1240.0, 1310.0, Double.MAX_VALUE, Double.NaN, "DU1234567");
+		callbacks.updateAccountTime("14:07");
+		assertNull(state.account.read(true), "not before the broker has ended its download");
+		callbacks.accountDownloadEnd("DU1234567");
+
+		Model.Account a = state.account.read(true);
+		assertEquals("DU*****67", a.account());
+		assertEquals("14:07", a.brokerTime());
+		assertEquals(List.of("AccountCode", "Cushion", "NetLiquidation"), a.values().stream().map(Model.AccountValue::key).toList());
+		assertEquals("DU*****67", a.values().get(0).value(), "an account id inside a value is masked");
+		assertNull(a.values().get(0).currency(), "a blank currency is none");
+		assertEquals("USD", a.values().get(2).currency());
+		assertEquals(2, a.positions().size());
+		Model.AccountPosition option = a.positions().get(0);
+		assertEquals(HELD_CALL, option.instrument(), "the contract of the portfolio line, in the bridge's words");
+		assertEquals(-1.0, option.quantity());
+		assertEquals(1310.0, option.averageCost());
+		assertNull(option.unrealizedPnl(), "IB's mark for a figure it has not reported");
+		assertNull(option.realizedPnl(), "and a figure that is no number cannot go into JSON");
+		assertEquals(HELD_SPY, a.positions().get(1).instrument());
+		assertEquals(2075.0, a.positions().get(1).unrealizedPnl());
+		assertFalse(Json.write(a).contains("DU1234567"), "the account id never leaves the bridge");
+		assertEquals(0, drain().size(), "the feed publishes no event");
+	}
+
+	@Test
+	void aPositionAtQuantityZeroAndAnInvalidQuantityAreNotListed() {
+		state.account.begin("DU*****67");
+		callbacks.updatePortfolio(held(HELD_SPY), Decimal.get(BigDecimal.valueOf(100)), 501.25, 50125.0, 480.5, 2075.0, 0.0, "DU1234567");
+		callbacks.updatePortfolio(held(HELD_SPY), Decimal.ZERO, 501.25, 0.0, 0.0, 0.0, 120.0, "DU1234567");
+		callbacks.updatePortfolio(held(HELD_CALL), Decimal.INVALID, 1.0, 1.0, 1.0, 1.0, 1.0, "DU1234567");
+		callbacks.updatePortfolio(null, Decimal.get(BigDecimal.ONE), 1.0, 1.0, 1.0, 1.0, 1.0, "DU1234567");
+		callbacks.accountDownloadEnd("DU1234567");
+		assertEquals(0, state.account.read(true).positions().size());
+	}
+
+	@Test
+	void theProfitAndLossComesFromTheRequestTheBridgeMadeAndNoOtherOne() {
+		state.account.begin("DU*****67");
+		state.account.pnlRequest(1007);
+		callbacks.accountDownloadEnd("DU1234567");
+		callbacks.pnl(1008, 1.0, 2.0, 3.0);
+		assertNull(state.account.read(true).pnl(), "another request's");
+		callbacks.pnl(1007, 123.4, Double.MAX_VALUE, 5.0);
+		assertEquals(new Model.AccountPnl(123.4, null, 5.0), state.account.read(true).pnl(), "IB's mark for a figure it has not computed is none");
+	}
+
+	@Test
+	void anErrorOfTheProfitAndLossRequestIsTheFeedsOwnNotTheBridgesLastErrorNorAnEvent() throws Exception {
+		state.account.begin("DU*****67");
+		state.account.pnlRequest(1007);
+		callbacks.error(1007, 0L, 321, "Error validating request: account DU1234567 is not allowed", null);
+		assertNull(state.status(false).lastError(), "the feed's refusal does not make the session look broken");
+		assertEquals(0, drain().size(), "and is no error event, which the engine and the portal read as the broker's");
+		assertEquals("321 Error validating request: account DU*****67 is not allowed", state.account.reason(), "kept, masked, as the reason of a reading that has not come");
+		callbacks.error(1009, 0L, 321, "an error of another request", null);
+		assertEquals("321 an error of another request", state.status(false).lastError(), "any other request's error is still the bridge's");
+	}
+
+	@Test
+	void anAccountSubscriptionThatIBRefusesOrTakesAwayIsTheReasonOfAReadingThatDidNotComeAndNotTheBridgesError() throws Exception {
+		callbacks.error(-1, 0L, 2101, "Unable to subscribe to account as the following clients are subscribed to a different account.", null);
+		assertNull(state.account.reason(), "no feed has begun: it is nobody's");
+		state.account.begin("DU*****67");
+		callbacks.error(-1, 0L, 2101, "Unable to subscribe to account as the following clients are subscribed to a different account.", null);
+		assertEquals("2101 Unable to subscribe to account as the following clients are subscribed to a different account.", state.account.reason());
+		assertNull(state.status(false).lastError(), "a 21xx message was never the bridge's last error");
+		state.account.clear();
+		state.account.begin("DU*****67");
+		callbacks.accountDownloadEnd("DU1234567");
+		callbacks.error(-1, 0L, 2100, "New account data requested from TWS. API client has been unsubscribed from account data.", null);
+		assertNull(state.account.reason(), "once the download has ended the reason does not matter: what was read is served as it is");
+		assertNotNull(state.account.read(true));
+	}
+
+	@Test
+	void theFeedEndsWithTheSessionAndALateLineIsNotServed() {
+		state.account.begin("DU*****67");
+		callbacks.updateAccountValue("NetLiquidation", "1012345.67", "USD", "DU1234567");
+		callbacks.accountDownloadEnd("DU1234567");
+		state.connected(true, 222);
+		assertNotNull(state.account.read(true));
+		callbacks.connectionClosed();
+		assertNull(state.account.read(true), "no line of the earlier session is served");
+		callbacks.updateAccountValue("NetLiquidation", "7.0", "USD", "DU1234567");
+		callbacks.accountDownloadEnd("DU1234567");
+		assertNull(state.account.read(true), "nor one that arrives after the session has ended");
+		assertTrue(state.account.begin("DU*****67"), "the next session reads again");
+	}
+
+	@Test
+	void theFirstAccountOfTheBrokersListStartsTheFeedAndNoneStartsNothing() {
+		List<String> known = new ArrayList<>();
+		callbacks.listener(new IbCallbacks.SessionListener() {
+			@Override public void closed() {}
+			@Override public void restored(boolean lost) {}
+			@Override public void accountKnown(String account) { known.add(account); }
+		});
+		callbacks.managedAccounts("DU1234567,DU7654321,");
+		callbacks.managedAccounts(" , DU1111111 ");
+		callbacks.managedAccounts("");
+		callbacks.managedAccounts(",");
+		assertEquals(List.of("DU1234567", "DU1111111"), known, "the first account only, and nothing for a list that names none");
+		assertNull(IbCallbacks.firstAccount(null));
+		assertEquals("DU1234567", IbCallbacks.firstAccount("DU1234567"));
+	}
 }

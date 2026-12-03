@@ -279,4 +279,19 @@ final class IbConnection implements IbCallbacks.SessionListener {
 			Thread.ofVirtual().name("ib-resubscribe").start(broker::resubscribe);
 		}
 	}
+
+	/**
+	 * The broker names the account of the session (on IB's dispatch thread, after the handshake): the account feed starts, on a thread of its own, so that
+	 * a refusal or a delay of it never touches the reading of the orders or the marking up of the session (FR-BRK-33).
+	 */
+	@Override
+	public void accountKnown(String account) {
+		Thread.ofVirtual().name("ib-account-feed").start(() -> {
+			try {
+				broker.startAccountFeed(account);
+			} catch (RuntimeException e) {
+				log.warn("The account feed could not be started: {}", Json.maskAccounts(e.toString()));
+			}
+		});
+	}
 }

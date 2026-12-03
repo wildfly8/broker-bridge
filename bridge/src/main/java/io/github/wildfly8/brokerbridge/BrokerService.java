@@ -57,6 +57,44 @@ final class BrokerService {
 		return state.status(ordersEnabled);
 	}
 
+	/**
+	 * Starts the session's standing read of the account the broker named (FR-BRK-33): its values and portfolio, and its profit and loss. It asks once per
+	 * session, and what goes wrong with it is the feed's own: it is logged and kept as the reason of a reading that did not come, and it is never thrown
+	 * to the session, whose marking up and reading of the orders do not wait for it (it runs on a thread of its own).
+	 */
+	void startAccountFeed(String account) {
+		String masked = Json.maskAccounts(account);
+		if (!state.account.begin(masked)) {
+			return;
+		}
+		try {
+			int pnlId = state.newRequestId();
+			state.account.pnlRequest(pnlId);
+			client.reqAccountUpdates(true, account);
+			client.reqPnL(pnlId, account);
+			log.info("Reading the account {}: values, portfolio and profit and loss", masked);
+		} catch (RuntimeException e) {
+			log.warn("The account feed could not be started: {}", Json.maskAccounts(e.toString()));
+			state.account.failed(Json.maskAccounts(e.toString()));
+		}
+	}
+
+	/**
+	 * The latest of the account (FR-BRK-33). 503 retryable while the session is down and until the broker has ended its first download of the account;
+	 * the feed is cleared with the session, so no line of an earlier one is served. It asks the broker for nothing.
+	 */
+	Model.Account account() {
+		if (!state.connected()) {
+			throw new ApiException(503, "broker disconnected", true);
+		}
+		Model.Account latest = state.account.read(state.linkUp());
+		if (latest == null) {
+			String reason = state.account.reason();
+			throw new ApiException(503, reason == null ? "the account has not been read yet" : "the account feed failed: " + reason, true);
+		}
+		return latest;
+	}
+
 	int subscribe(SubscriptionRequest r) {
 		Contract contract = Contracts.toIb(r.instrument());
 		requireConnected();

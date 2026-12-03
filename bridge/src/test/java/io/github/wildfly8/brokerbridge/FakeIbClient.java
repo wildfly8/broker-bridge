@@ -27,6 +27,10 @@ class FakeIbClient implements IbClient {
 	volatile Runnable onCompletedOrders = () -> {};
 	/** Runs when the socket is closed by {@link #disconnect}; IB's client reports the closed connection to its callbacks there. */
 	volatile Runnable onDisconnect = () -> {};
+	/** Runs when the account's values and portfolio are asked for, with the account: a test answers through the callbacks, or throws to refuse the request. */
+	volatile java.util.function.Consumer<String> onAccountUpdates = account -> {};
+	/** Runs when the account's profit and loss is asked for, with the request id. */
+	volatile java.util.function.IntConsumer onPnl = id -> {};
 
 	@Override
 	public boolean connect(String host, int port, int clientId) {
@@ -126,6 +130,23 @@ class FakeIbClient implements IbClient {
 	public void reqCompletedOrders(boolean apiOnly) {
 		calls.add("completedOrders " + apiOnly);
 		onCompletedOrders.run();
+	}
+
+	@Override
+	public void reqAccountUpdates(boolean subscribe, String account) {
+		calls.add("accountUpdates " + subscribe + " " + account);
+		onAccountUpdates.accept(account);
+	}
+
+	@Override
+	public void reqPnL(int reqId, String account) {
+		calls.add("pnl " + reqId + " " + account);
+		onPnl.accept(reqId);
+	}
+
+	@Override
+	public void cancelPnL(int reqId) {
+		calls.add("cancelPnl " + reqId);
 	}
 
 	long count(String prefix) {
