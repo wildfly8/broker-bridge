@@ -17,6 +17,11 @@ class JsonTest {
 		assertEquals("U1*****21", Json.maskAccounts("U12345621"));
 		assertEquals("accounts DU*****67,DF****56 ok", Json.maskAccounts("accounts DU1234567,DF123456 ok"));
 		assertEquals("order 1234567 at SMART", Json.maskAccounts("order 1234567 at SMART"));
+		// ids with a letter after the prefix (the owner's paper account has one), and the other prefixes of IB
+		assertEquals("DU*****56", Json.maskAccounts("DUR123456"));
+		assertEquals("account DU*****56 is not allowed", Json.maskAccounts("account DUR123456 is not allowed"));
+		assertEquals("DI*****67 and I1****67", Json.maskAccounts("DI1234567 and I1234567"));
+		assertEquals("SPY and USD and ID", Json.maskAccounts("SPY and USD and ID"));
 		assertNull(Json.maskAccounts(null));
 	}
 

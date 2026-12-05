@@ -14,8 +14,8 @@ public final class Json {
 			.setSerializationInclusion(JsonInclude.Include.NON_NULL)
 			.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
 
-	/** IB account ids such as DU1234567 / U1234567 / DF123456. */
-	private static final Pattern ACCOUNT_ID = Pattern.compile("\\b(D?[UF]\\d{5,})\\b");
+	/** IB account ids such as DU1234567 / U1234567 / DF123456, and those with a letter after the prefix (DUR123456); the VM's log filter (infra/vm/mask.sh) knows the same shapes. */
+	private static final Pattern ACCOUNT_ID = Pattern.compile("\\b(D?[UFI][A-Z]?\\d{5,})\\b");
 
 	private Json() {}
 
